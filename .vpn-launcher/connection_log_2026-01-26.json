@@ -1,0 +1,17 @@
+[
+  {
+    "timestamp": "2026-01-26T16:12:55.901502",
+    "event": "connect",
+    "duration": null
+  },
+  {
+    "timestamp": "2026-01-26T16:12:57.903638",
+    "event": "disconnect",
+    "duration": "00h 14m 19s"
+  },
+  {
+    "timestamp": "2026-01-26T16:12:57.903806",
+    "event": "error",
+    "message": "Connection timeout: failed to establish VPN tunnel"
+  }
+]
