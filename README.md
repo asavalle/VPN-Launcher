@@ -110,7 +110,15 @@ update-desktop-database ~/.local/share/applications/
 
 4. Click "Save Config"
 
-5. To save your VPN password:
+5. **Important**: The GUI only configures basic settings. For proper DNS and routing, you need to manually add additional options to `/etc/openfortivpn/config`. See `config.sample` for all available options, especially:
+   ```
+   set-routes = 1
+   set-dns = 1
+   pppd-use-peerdns = 1
+   ```
+   These settings ensure internal DNS resolution and routing work correctly.
+
+6. To save your VPN password:
    - Enter current password (leave blank if not set)
    - Enter new password
    - Confirm new password
@@ -150,7 +158,7 @@ Click "Disconnect" to terminate the VPN connection.
 ├── vpn_launcher.py          # Main GUI application
 ├── vpn-config-helper.sh     # Helper for config read/write
 ├── openfortivpn-sudoers     # Sudoers configuration template
-├── vpn-launcher.desktop     # Desktop entry
+├── config.sample            # Sample OpenFortiVPN config with all options
 └── README.md
 
 System files:

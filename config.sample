@@ -1,0 +1,42 @@
+# OpenFortiVPN Configuration Sample
+# Copy this to /etc/openfortivpn/config and edit with your details
+#
+# Basic settings (configured via GUI Settings panel):
+
+# VPN gateway hostname or IP address
+host = vpn.example.com
+
+# VPN gateway port (usually 443 or 10443)
+port = 443
+
+# Your VPN username
+username = your-username
+
+# Certificate fingerprint (SHA256)
+# If you get a certificate error, copy the sha256 digest from the error message
+# and paste it here, then reconnect
+trusted-cert = abc123def456...
+
+# DNS and Routing Configuration (must be added manually)
+# These settings ensure proper DNS resolution and routing for internal resources
+
+# Automatically configure routes for internal networks
+set-routes = 1
+
+# Use DNS servers provided by the VPN
+set-dns = 1
+
+# Tell pppd to use DNS from the VPN peer
+pppd-use-peerdns = 1
+
+# Optional: Enable pppd logging for troubleshooting
+pppd-log = /tmp/pppd.log
+
+# Optional: Half-internet routes (split tunneling)
+# Uncomment if you want only specific networks to go through VPN
+# half-internet-routes = 0
+
+# Optional: Specify custom routes (if set-routes doesn't work)
+# Format: route1, route2, route3
+# Example: 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16
+# pppd-ipparam = "10.0.0.0/8"
