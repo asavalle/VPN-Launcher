@@ -1,0 +1,8 @@
+# Allow user to run openfortivpn and pkill openfortivpn without password
+# Install this file to /etc/sudoers.d/ with:
+#   sudo visudo -cf /home/anthony/Downloads/installers/openfortivpn-sudoers
+#   sudo cp /home/anthony/Downloads/installers/openfortivpn-sudoers /etc/sudoers.d/openfortivpn
+
+anthony ALL=(ALL) NOPASSWD: /usr/bin/openfortivpn
+anthony ALL=(ALL) NOPASSWD: /usr/bin/pkill -TERM openfortivpn
+anthony ALL=(ALL) NOPASSWD: /usr/bin/pkill -KILL openfortivpn
