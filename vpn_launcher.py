@@ -10,6 +10,7 @@ import subprocess
 import threading
 import keyring
 import os
+import base64
 import configparser
 import json
 import time
@@ -124,12 +125,131 @@ class ConnectionLogger:
             except Exception as e:
                 print(f"Error opening log file: {e}")
 
+class HelperError(Exception):
+    """Raised when the privileged helper fails or is unavailable."""
+    pass
+
+class PrivilegedHelper:
+    """Manage a single, long-lived elevated helper process.
+
+    The helper is started once via pkexec (one authentication prompt) and then
+    kept alive for the rest of the session. Config reads/writes are exchanged
+    over stdin/stdout as base64-framed, line-oriented messages, so no further
+    authentication is required until the process exits.
+    """
+
+    def __init__(self, helper_script):
+        self.helper_script = helper_script
+        self.proc = None
+        self._lock = threading.Lock()
+
+    def is_alive(self):
+        return self.proc is not None and self.proc.poll() is None
+
+    def start(self):
+        """Start and authenticate the helper. Returns True on success.
+
+        Triggers the single pkexec prompt. If the user cancels or auth fails,
+        the helper's stdout closes and we report failure.
+        """
+        with self._lock:
+            if self.is_alive():
+                return True
+            try:
+                self.proc = subprocess.Popen(
+                    ['pkexec', self.helper_script, 'serve'],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                    bufsize=1,
+                )
+            except Exception:
+                self.proc = None
+                return False
+            # Handshake: confirm the elevated process is actually running. A
+            # cancelled/failed auth makes pkexec exit, so readline() hits EOF.
+            try:
+                self.proc.stdin.write('PING\n')
+                self.proc.stdin.flush()
+                line = self.proc.stdout.readline()
+            except Exception:
+                line = ''
+            if line.strip() == 'OK':
+                return True
+            self._terminate_locked()
+            return False
+
+    def read_config(self):
+        """Return the config file contents as text (empty string if missing)."""
+        resp = self._request('READ')
+        status, _, payload = resp.partition(' ')
+        if status != 'OK':
+            raise HelperError(payload or 'read failed')
+        if not payload:
+            return ''
+        try:
+            return base64.b64decode(payload).decode('utf-8', errors='replace')
+        except Exception as e:
+            raise HelperError(f'could not decode config: {e}')
+
+    def write_config(self, text):
+        """Write text to the config file via the elevated helper."""
+        payload = base64.b64encode(text.encode('utf-8')).decode('ascii')
+        resp = self._request('WRITE ' + payload)
+        status, _, msg = resp.partition(' ')
+        if status != 'OK':
+            raise HelperError(msg or 'write failed')
+
+    def stop(self):
+        """Ask the helper to quit and clean up the process."""
+        with self._lock:
+            if self.proc is None:
+                return
+            try:
+                if self.proc.poll() is None:
+                    self.proc.stdin.write('QUIT\n')
+                    self.proc.stdin.flush()
+                    self.proc.wait(timeout=2)
+            except Exception:
+                pass
+            self._terminate_locked()
+
+    def _request(self, message):
+        with self._lock:
+            if not self.is_alive():
+                raise HelperError('privileged helper is not running')
+            try:
+                self.proc.stdin.write(message + '\n')
+                self.proc.stdin.flush()
+                line = self.proc.stdout.readline()
+            except Exception as e:
+                raise HelperError(f'helper communication failed: {e}')
+            if line == '':
+                raise HelperError('privileged helper closed unexpectedly')
+            return line.rstrip('\n')
+
+    def _terminate_locked(self):
+        if self.proc is None:
+            return
+        try:
+            if self.proc.poll() is None:
+                self.proc.terminate()
+                self.proc.wait(timeout=2)
+        except Exception:
+            try:
+                self.proc.kill()
+            except Exception:
+                pass
+        self.proc = None
+
 class VPNLauncher:
     def __init__(self, root):
         self.root = root
         self.root.title("FortiVPN Launcher")
         self.root.geometry("520x620")
-        self.root.resizable(False, False)
+        self.root.resizable(True, True)
+        self.root.minsize(520, 560)
 
         self.vpn_process = None
         self.is_connected = False
@@ -137,6 +257,8 @@ class VPNLauncher:
         self.helper_script = "/usr/local/bin/vpn-config-helper"
         self.keyring_service = "openfortivpn"
         self.admin_authenticated = False  # pkexec-authenticated this session
+        # Long-lived elevated helper: authenticate once, reuse for the session.
+        self.helper = PrivilegedHelper(self.helper_script)
         self.current_config = {}
         
         # Initialize connection logger and uptime tracking
@@ -155,6 +277,9 @@ class VPNLauncher:
         else:
             self.show_main_panel()
 
+        # Ensure the elevated helper is torn down when the window closes.
+        self.root.protocol("WM_DELETE_WINDOW", self.on_close)
+
     def create_widgets(self):
         # Containers
         self.main_frame = ttk.Frame(self.root, padding="10")
@@ -172,6 +297,15 @@ class VPNLauncher:
         ttk.Label(creds_frame, text="Password:").grid(row=1, column=0, sticky=tk.W, padx=5, pady=2)
         self.main_password_entry = ttk.Entry(creds_frame, width=30, show="*")
         self.main_password_entry.grid(row=1, column=1, sticky=(tk.W, tk.E), padx=5, pady=2)
+
+        self.show_password_var = tk.BooleanVar(value=False)
+        self.show_password_check = ttk.Checkbutton(
+            creds_frame,
+            text="Show password",
+            variable=self.show_password_var,
+            command=self._toggle_password_visibility,
+        )
+        self.show_password_check.grid(row=2, column=1, sticky=tk.W, padx=5, pady=(0, 2))
         
         creds_frame.columnconfigure(1, weight=1)
 
@@ -205,8 +339,13 @@ class VPNLauncher:
         log_frame = ttk.LabelFrame(self.main_frame, text="Connection Log", padding="10")
         log_frame.grid(row=3, column=0, sticky=(tk.W, tk.E, tk.N, tk.S), pady=5)
 
-        self.log_text = scrolledtext.ScrolledText(log_frame, height=20, width=60, state=tk.DISABLED)
+        self.log_text = scrolledtext.ScrolledText(log_frame, height=12, width=60, wrap=tk.WORD, state=tk.DISABLED)
         self.log_text.grid(row=0, column=0, sticky=(tk.W, tk.E, tk.N, tk.S))
+
+        # Let the log text fill and grow with the Connection Log frame so the
+        # scrollbar stays usable instead of the widget being clipped off-screen.
+        log_frame.columnconfigure(0, weight=1)
+        log_frame.rowconfigure(0, weight=1)
 
         # Grid weights for main
         self.main_frame.columnconfigure(0, weight=1)
@@ -270,6 +409,11 @@ class VPNLauncher:
         self.root.columnconfigure(0, weight=1)
         self.root.rowconfigure(0, weight=1)
 
+    def _toggle_password_visibility(self):
+        # Reveal or mask the login password based on the checkbox state
+        show = "" if self.show_password_var.get() else "*"
+        self.main_password_entry.config(show=show)
+
     # ---- Panel toggling and auth ----
     def show_main_panel(self):
         # Auto-populate username and password from config/keyring
@@ -288,10 +432,9 @@ class VPNLauncher:
         self.main_frame.grid(row=0, column=0, sticky=(tk.N, tk.S, tk.E, tk.W))
 
     def show_admin_panel(self):
-        # Load config with privileges once when entering admin panel
-        if self.admin_authenticated:
-            self.load_config_with_privileges()
-
+        # Config was already read during authenticate_admin's single pkexec
+        # prompt, so we intentionally do NOT re-read with privileges here.
+        # The previous re-read caused a second pkexec prompt when opening Settings.
         # Populate fields from current_config
         self.gateway_entry.delete(0, tk.END)
         self.port_entry.delete(0, tk.END)
@@ -311,32 +454,31 @@ class VPNLauncher:
         self.admin_frame.grid(row=0, column=0, sticky=(tk.N, tk.S, tk.E, tk.W))
 
     def toggle_admin_panel(self):
-        if not self.admin_authenticated:
+        # Re-authenticate if we've never unlocked or the helper has since exited.
+        if not self.admin_authenticated or not self.helper.is_alive():
             self.authenticate_admin(callback=self.show_admin_panel)
         else:
             self.show_admin_panel()
 
     def authenticate_admin(self, callback=None):
-        # Authenticate and load config in one shot to avoid multiple prompts
+        # Start the long-lived elevated helper (single pkexec prompt) and read
+        # the current config through it. Runs in a worker thread so the GUI is
+        # not frozen while the pkexec dialog is on screen.
         def worker():
             try:
-                # Use helper script to read config with single pkexec prompt
-                proc = subprocess.run(
-                    ['pkexec', self.helper_script, 'read'],
-                    capture_output=True,
-                    text=True
-                )
-                if proc.returncode == 0:
-                    self.admin_authenticated = True
-                    # Parse the config that was just read
-                    if proc.stdout:
-                        self.current_config = self._parse_config_text(proc.stdout)
-                    if callback:
-                        self.root.after(0, callback)
-                else:
+                if not self.helper.start():
                     self.root.after(0, lambda: messagebox.showerror("Authentication failed", "Admin unlock was not granted."))
+                    return
+                self.admin_authenticated = True
+                # Read the config through the now-authenticated helper.
+                try:
+                    self.current_config = self._parse_config_text(self.helper.read_config())
+                except HelperError as e:
+                    self.root.after(0, lambda e=e: messagebox.showerror("Error", f"Failed to read config: {e}"))
+                if callback:
+                    self.root.after(0, callback)
             except Exception as e:
-                self.root.after(0, lambda: messagebox.showerror("Error", f"Admin unlock failed: {e}"))
+                self.root.after(0, lambda e=e: messagebox.showerror("Error", f"Admin unlock failed: {e}"))
         threading.Thread(target=worker, daemon=True).start()
 
     # ---- Config I/O ----
@@ -360,21 +502,6 @@ class VPNLauncher:
                     self.current_config = self._parse_config_text(f.read())
         except Exception as e:
             self.log_message(f"Info: could not read {self.config_path} without privileges: {e}")
-
-    def load_config_with_privileges(self):
-        # Use helper script to read config (should already be loaded during auth)
-        try:
-            proc = subprocess.run(
-                ['pkexec', self.helper_script, 'read'],
-                capture_output=True,
-                text=True
-            )
-            if proc.returncode == 0:
-                self.current_config = self._parse_config_text(proc.stdout)
-            else:
-                messagebox.showerror("Error", f"Failed to read config with privileges: {proc.stderr}")
-        except Exception as e:
-            messagebox.showerror("Error", f"Failed to read config with privileges: {e}")
 
     def save_config(self):
         if not self.admin_authenticated:
@@ -400,27 +527,26 @@ class VPNLauncher:
             config_lines.append(f"trusted-cert = {cert}")
         config_content = "\n".join(config_lines) + "\n"
 
+        # The elevated helper is normally already running (from unlocking
+        # Settings), so this writes WITHOUT another auth prompt. Only if the
+        # helper has exited do we restart it (which re-prompts once).
+        if not self.helper.is_alive():
+            if not self.helper.start():
+                messagebox.showerror("Authentication failed", "Admin unlock was not granted.")
+                return
+
         try:
-            # Use helper script to write config
-            process = subprocess.Popen(
-                ['pkexec', self.helper_script, 'write'],
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True
-            )
-            _, stderr = process.communicate(input=config_content)
-            if process.returncode == 0:
-                self.current_config.update({'host': gateway, 'port': port, 'username': username})
-                if cert:
-                    self.current_config['trusted-cert'] = cert
-                else:
-                    self.current_config.pop('trusted-cert', None)
-                messagebox.showinfo("Success", "Configuration saved.")
-            else:
-                messagebox.showerror("Error", f"Failed to save config: {stderr}")
-        except Exception as e:
-            messagebox.showerror("Error", f"Failed to save config: {str(e)}")
+            self.helper.write_config(config_content)
+        except HelperError as e:
+            messagebox.showerror("Error", f"Failed to save config: {e}")
+            return
+
+        self.current_config.update({'host': gateway, 'port': port, 'username': username})
+        if cert:
+            self.current_config['trusted-cert'] = cert
+        else:
+            self.current_config.pop('trusted-cert', None)
+        messagebox.showinfo("Success", "Configuration saved.")
 
     def save_password(self):
         if not self.admin_authenticated:
@@ -602,6 +728,14 @@ class VPNLauncher:
         minutes = (seconds % 3600) // 60
         secs = seconds % 60
         return f"{hours}h {minutes}m {secs}s"
+
+    def on_close(self):
+        # Tear down the elevated helper before exiting so no root process lingers.
+        try:
+            self.helper.stop()
+        except Exception:
+            pass
+        self.root.destroy()
 
 def main():
     root = tk.Tk()
