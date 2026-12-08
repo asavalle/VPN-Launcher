@@ -100,6 +100,7 @@ Icon=network-vpn
 Terminal=false
 Categories=Network;
 StartupNotify=true
+StartupWMClass=Vpn-launcher
 Keywords=vpn;fortinet;network;
 EOF
 

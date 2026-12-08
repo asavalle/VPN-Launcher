@@ -738,7 +738,7 @@ class VPNLauncher:
         self.root.destroy()
 
 def main():
-    root = tk.Tk()
+    root = tk.Tk(className='vpn-launcher')
     app = VPNLauncher(root)
     root.mainloop()
 
